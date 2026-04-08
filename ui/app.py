@@ -9,6 +9,7 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import streamlit as st
+import plotly.graph_objects as go
 from debate_engine.schemas import DebateConfig, DebateState
 from debate_engine.orchestrator import DebateOrchestrator
 from utils.export import to_plain_text, to_json, to_markdown
@@ -63,6 +64,39 @@ def render_agent_card(resp, side: str):
             st.markdown(f"**Closing:** *{resp.closing_line}*")
 
 
+def render_score_chart(state: DebateState):
+    v = state.verdict
+    criteria = ["Coherence", "Evidence", "Persuasiveness", "Rebuttal Quality", "Overall"]
+    fields    = ["coherence", "evidence", "persuasiveness", "rebuttal_quality", "overall"]
+
+    pro_vals = [getattr(v.pro_scores, f) for f in fields]
+    con_vals = [getattr(v.con_scores, f) for f in fields]
+
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        name="PRO", x=criteria, y=pro_vals,
+        marker_color="#2e7d32", text=[f"{v:.1f}" for v in pro_vals],
+        textposition="outside",
+    ))
+    fig.add_trace(go.Bar(
+        name="CON", x=criteria, y=con_vals,
+        marker_color="#c62828", text=[f"{v:.1f}" for v in con_vals],
+        textposition="outside",
+    ))
+    fig.update_layout(
+        barmode="group",
+        yaxis=dict(range=[0, 11], title="Score (0–10)"),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        margin=dict(t=40, b=20),
+        height=360,
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+    )
+    fig.update_xaxes(showgrid=False)
+    fig.update_yaxes(showgrid=True, gridcolor="rgba(0,0,0,0.07)")
+    st.plotly_chart(fig, use_container_width=True)
+
+
 def render_verdict(state: DebateState):
     v = state.verdict
 
@@ -103,7 +137,8 @@ def render_verdict(state: DebateState):
         with c3:
             st.progress(con_s / 10, text=f"{con_s:.1f}")
 
-    st.markdown("")
+    render_score_chart(state)
+
     col_pro, col_con = st.columns(2)
     with col_pro:
         st.markdown(
