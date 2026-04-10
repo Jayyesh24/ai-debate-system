@@ -95,40 +95,69 @@ def parse_agent_response(raw: str, stance: str, round_number: int) -> Optional[d
     }
 
 
-def parse_judge_verdict(raw: str, topic: str) -> Optional[dict]:
+def parse_judge_verdict(raw: str, topic: str, debaters: list) -> Optional[dict]:
     """
     Parse the judge's raw response into a dict.
     Returns a minimal error verdict if parsing fails entirely.
+    debaters: list of DebaterConfig objects
     """
     data = extract_json(raw)
+    debater_ids = [d.id for d in debaters]
+
+    def default_score_dict():
+        return {did: _default_scores() for did in debater_ids}
 
     if data is not None:
         data.setdefault("topic", topic)
-        # Ensure nested score dicts exist
-        for side in ("pro_scores", "con_scores"):
-            if side not in data or not isinstance(data[side], dict):
-                data[side] = _default_scores()
-            for field in ("coherence", "evidence", "persuasiveness", "rebuttal_quality", "overall"):
-                data[side].setdefault(field, 5.0)
-        data.setdefault("winner", "pro")
+
+        # Ensure scores dict exists and has all debater IDs
+        if "scores" not in data or not isinstance(data["scores"], dict):
+            data["scores"] = default_score_dict()
+        else:
+            for did in debater_ids:
+                if did not in data["scores"]:
+                    data["scores"][did] = _default_scores()
+                elif isinstance(data["scores"][did], dict):
+                    for field in ("coherence", "evidence", "persuasiveness", "rebuttal_quality", "overall"):
+                        data["scores"][did].setdefault(field, 5.0)
+
+        # Ensure reasonings dict
+        if "reasonings" not in data or not isinstance(data["reasonings"], dict):
+            data["reasonings"] = {did: "[Reasoning not available]" for did in debater_ids}
+        else:
+            for did in debater_ids:
+                data["reasonings"].setdefault(did, "[Reasoning not available]")
+
+        # winner_id
+        data.setdefault("winner_id", debater_ids[0] if debater_ids else "debater_0")
+
+        # summary
         data.setdefault("summary", "[Summary not available]")
-        data.setdefault("pro_reasoning", "[Reasoning not available]")
-        data.setdefault("con_reasoning", "[Reasoning not available]")
-        data.setdefault("notable_strengths", {"pro": "", "con": ""})
-        data.setdefault("notable_weaknesses", {"pro": "", "con": ""})
+
+        # notable_strengths / notable_weaknesses
+        if "notable_strengths" not in data or not isinstance(data["notable_strengths"], dict):
+            data["notable_strengths"] = {did: "" for did in debater_ids}
+        else:
+            for did in debater_ids:
+                data["notable_strengths"].setdefault(did, "")
+
+        if "notable_weaknesses" not in data or not isinstance(data["notable_weaknesses"], dict):
+            data["notable_weaknesses"] = {did: "" for did in debater_ids}
+        else:
+            for did in debater_ids:
+                data["notable_weaknesses"].setdefault(did, "")
+
         return data
 
     logger.error("Judge verdict could not be parsed. Raw: %s", raw[:500])
     return {
         "topic": topic,
-        "pro_scores": _default_scores(),
-        "con_scores": _default_scores(),
-        "pro_reasoning": "[Parse error]",
-        "con_reasoning": "[Parse error]",
-        "winner": "pro",
+        "scores": default_score_dict(),
+        "reasonings": {did: "[Parse error]" for did in debater_ids},
+        "winner_id": debater_ids[0] if debater_ids else "debater_0",
         "summary": f"Judging failed due to parse error. Raw response: {raw[:300]}",
-        "notable_strengths": {"pro": "", "con": ""},
-        "notable_weaknesses": {"pro": "", "con": ""},
+        "notable_strengths": {did: "" for did in debater_ids},
+        "notable_weaknesses": {did: "" for did in debater_ids},
     }
 
 

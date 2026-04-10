@@ -6,6 +6,7 @@ from enum import Enum
 class Stance(str, Enum):
     PRO = "pro"
     CON = "con"
+    NEUTRAL = "neutral"
 
 
 class ArgumentType(str, Enum):
@@ -14,7 +15,16 @@ class ArgumentType(str, Enum):
     CLOSING = "closing"
 
 
+class DebaterConfig(BaseModel):
+    id: str                        # e.g. "debater_0"
+    name: str                      # display name e.g. "Pro", "Con", "Analyst"
+    stance: Stance
+    model: str
+    persona: Optional[str] = None
+
+
 class AgentResponse(BaseModel):
+    debater_id: str
     stance: Stance
     round_number: int
     argument_type: ArgumentType
@@ -22,7 +32,7 @@ class AgentResponse(BaseModel):
     evidence_or_reasoning: list[str]
     attack_on_opponent: Optional[str] = None
     closing_line: str
-    raw_text: str  # Full prose argument for display
+    raw_text: str
 
 
 class AgentScores(BaseModel):
@@ -35,34 +45,38 @@ class AgentScores(BaseModel):
 
 class JudgeVerdict(BaseModel):
     topic: str
-    pro_scores: AgentScores
-    con_scores: AgentScores
-    pro_reasoning: str
-    con_reasoning: str
-    winner: Stance
+    scores: dict[str, AgentScores]       # debater_id -> scores
+    reasonings: dict[str, str]            # debater_id -> evaluation text
+    winner_id: str
     summary: str
-    notable_strengths: dict[str, str]   # {"pro": "...", "con": "..."}
-    notable_weaknesses: dict[str, str]  # {"pro": "...", "con": "..."}
+    notable_strengths: dict[str, str]     # debater_id -> strength
+    notable_weaknesses: dict[str, str]    # debater_id -> weakness
 
 
 class DebateConfig(BaseModel):
     topic: str
     num_rounds: int = 3
-    model: str = "gpt-4o-mini"
     temperature: float = 0.8
-    pro_persona: Optional[str] = None
-    con_persona: Optional[str] = None
+    complexity: int = 3
+    debaters: list[DebaterConfig]
+    judge_model: str = "gpt-4o-mini"
 
 
 class RoundEntry(BaseModel):
     round_number: int
-    pro_response: AgentResponse
-    con_response: AgentResponse
+    responses: list[AgentResponse]   # ordered by debater turn
 
 
 class DebateState(BaseModel):
     config: DebateConfig
     rounds: list[RoundEntry] = []
     verdict: Optional[JudgeVerdict] = None
-    # pending | running | judging | complete | error
     status: str = "pending"
+
+
+def default_debaters(model: str) -> list[DebaterConfig]:
+    """Standard 2-debater Pro vs Con setup."""
+    return [
+        DebaterConfig(id="debater_0", name="Pro",  stance=Stance.PRO, model=model),
+        DebaterConfig(id="debater_1", name="Con",  stance=Stance.CON, model=model),
+    ]

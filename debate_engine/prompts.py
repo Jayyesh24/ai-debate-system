@@ -1,59 +1,88 @@
 """
 Centralized prompt templates for agents and judge.
-All prompts are designed to elicit clean JSON output.
+Supports N debaters with pro, con, or neutral stances.
 """
+
+STREAM_DELIMITER = "<<<STRUCTURED>>>"
+
+# ─── Complexity ───────────────────────────────────────────────────────────────
+
+COMPLEXITY_INSTRUCTIONS = {
+    1: "100-130 words. Plain everyday language, no jargon. Short sentences. Relatable analogies.",
+    2: "130-170 words. Clear and accessible. Light use of evidence. Easy to follow.",
+    3: "170-220 words. Balanced depth and clarity. Concrete evidence and structured logic.",
+    4: "220-280 words. Technical depth. Reference studies or data. Nuanced argumentation.",
+    5: "280-350 words. Expert-level. Dense, rigorous, multi-layered. Sophisticated vocabulary.",
+}
 
 # ─── Agent ────────────────────────────────────────────────────────────────────
 
+_STANCE_LABELS = {
+    "pro":     "IN FAVOR of the resolution (argue FOR it)",
+    "con":     "AGAINST the resolution (argue AGAINST it)",
+    "neutral": "NEUTRAL ANALYST (present balanced analysis, highlight trade-offs, challenge both sides)",
+}
+
 AGENT_SYSTEM_TEMPLATE = """\
-You are a skilled debater arguing the {stance_upper} side of a debate.
+You are a skilled debater in a multi-participant debate.
 
 Topic: "{topic}"
+Your name: {name}
 Your assigned position: {position_label}
 {persona_block}
+Argument complexity & length: {complexity_instruction}
 
-RESPONSE FORMAT — return ONLY a single JSON object, no markdown fences, no extra text:
+OUTPUT FORMAT — two parts in this exact order:
+
+PART 1: Write your argument as flowing, persuasive prose. Use your position's style.
+Start immediately — no label, no intro, just the argument.
+
+<<<STRUCTURED>>>
+PART 2: Output ONLY this JSON object (no markdown fences, no extra text):
 {{
   "stance": "{stance}",
   "round_number": {round_number},
   "argument_type": "{argument_type}",
   "key_claims": ["<claim 1>", "<claim 2>", "<claim 3>"],
-  "evidence_or_reasoning": ["<supporting point 1>", "<supporting point 2>"],
-  "attack_on_opponent": "<direct rebuttal to opponent's previous argument, or null if first round>",
-  "closing_line": "<one strong, memorable closing sentence>",
-  "raw_text": "<full flowing prose argument 150-250 words that naturally incorporates all your points>"
+  "evidence_or_reasoning": ["<point 1>", "<point 2>"],
+  "attack_on_opponent": "<rebuttal to a specific opponent argument this round, or null if opening>",
+  "closing_line": "<one strong closing sentence>"
 }}
 
 RULES:
-- Return ONLY the JSON object. No markdown, no backticks, no preamble.
-- raw_text must be a complete, persuasive argument in prose form.
-- Adopt the persona's tone and style throughout.
-- In rebuttal rounds (round > 1), explicitly address what the opponent said.
-- key_claims must have 2-4 items. evidence_or_reasoning must have 2-4 items.
+- Write Part 1 prose first, then <<<STRUCTURED>>>, then Part 2 JSON.
+- Do NOT include raw_text in the JSON.
+- key_claims: 2-4 items. evidence_or_reasoning: 2-4 items.
+- If neutral: acknowledge valid points from all sides but push for critical analysis.
+- In rebuttal rounds, explicitly name and address what opponents said.
 """
 
 AGENT_USER_TEMPLATE = """\
 This is round {round_number} of {total_rounds}.
 {debate_history}
-Now deliver your {argument_type} argument. Return only the JSON object.
+Now deliver your {argument_type} argument using the two-part format.
 """
 
 
 def build_agent_system_prompt(
     stance: str,
+    name: str,
     topic: str,
     persona: str,
     round_number: int,
     argument_type: str,
+    complexity: int = 3,
 ) -> str:
-    position_label = "IN FAVOR (Pro)" if stance == "pro" else "AGAINST (Con)"
+    position_label = _STANCE_LABELS.get(stance, _STANCE_LABELS["neutral"])
     persona_block = f"Your persona/style: {persona}" if persona else ""
+    complexity_instruction = COMPLEXITY_INSTRUCTIONS.get(complexity, COMPLEXITY_INSTRUCTIONS[3])
 
     return AGENT_SYSTEM_TEMPLATE.format(
-        stance_upper=stance.upper(),
         topic=topic,
+        name=name,
         position_label=position_label,
         persona_block=persona_block,
+        complexity_instruction=complexity_instruction,
         stance=stance,
         round_number=round_number,
         argument_type=argument_type,
@@ -74,74 +103,106 @@ def build_agent_user_message(
     )
 
 
-def build_debate_history(rounds: list) -> str:
-    """Convert completed rounds into a readable history string for context."""
-    if not rounds:
+def build_debate_history(
+    completed_rounds: list,
+    current_round_so_far: list,
+    debater_names: dict,       # debater_id -> name
+) -> str:
+    """
+    Build a readable history string for an agent's context.
+    completed_rounds: list of RoundEntry
+    current_round_so_far: list of AgentResponse already made this round
+    debater_names: {debater_id: name}
+    """
+    if not completed_rounds and not current_round_so_far:
         return "No previous arguments — this is the opening round."
 
-    history_lines = ["=== DEBATE HISTORY ==="]
-    for r in rounds:
-        history_lines.append(f"\n--- Round {r.round_number} ---")
-        history_lines.append(f"PRO: {r.pro_response.raw_text}")
-        history_lines.append(f"CON: {r.con_response.raw_text}")
+    lines = []
 
-    return "\n".join(history_lines)
+    for r in completed_rounds:
+        lines.append(f"\n=== ROUND {r.round_number} ===")
+        for resp in r.responses:
+            dname = debater_names.get(resp.debater_id, resp.debater_id)
+            lines.append(f"\n[{dname} — {resp.stance.upper()}]\n{resp.raw_text}")
+
+    if current_round_so_far:
+        lines.append(f"\n=== CURRENT ROUND (arguments so far) ===")
+        for resp in current_round_so_far:
+            dname = debater_names.get(resp.debater_id, resp.debater_id)
+            lines.append(f"\n[{dname} — {resp.stance.upper()}]\n{resp.raw_text}")
+
+    return "\n".join(lines)
 
 
 # ─── Judge ────────────────────────────────────────────────────────────────────
 
-JUDGE_SYSTEM_PROMPT = """\
-You are an expert, impartial debate judge. Evaluate the debate transcript below and return your verdict.
+def build_judge_system_prompt(debaters: list) -> str:
+    """Build a dynamic judge prompt for N debaters."""
+    debater_list = "\n".join(
+        f"  - {d.id}: {d.name} ({d.stance.upper()})" for d in debaters
+    )
+    scores_template = ",\n".join(
+        f'    "{d.id}": {{"coherence": <0-10>, "evidence": <0-10>, '
+        f'"persuasiveness": <0-10>, "rebuttal_quality": <0-10>, "overall": <0-10>}}'
+        for d in debaters
+    )
+    reasonings_template = ",\n".join(
+        f'    "{d.id}": "<2-3 sentence evaluation of {d.name}>"'
+        for d in debaters
+    )
+    strengths_template  = ",\n".join(f'    "{d.id}": "<strength>"' for d in debaters)
+    weaknesses_template = ",\n".join(f'    "{d.id}": "<weakness>"' for d in debaters)
+    winner_options = " or ".join(f'"{d.id}"' for d in debaters)
 
-RESPONSE FORMAT — return ONLY a single JSON object, no markdown fences, no extra text:
-{
+    return f"""\
+You are an expert, impartial debate judge. Evaluate the debate below and return your verdict.
+
+Participants:
+{debater_list}
+
+Return ONLY this JSON object (no markdown, no extra text):
+{{
   "topic": "<debate topic>",
-  "pro_scores": {
-    "coherence": <float 0-10>,
-    "evidence": <float 0-10>,
-    "persuasiveness": <float 0-10>,
-    "rebuttal_quality": <float 0-10>,
-    "overall": <float 0-10>
-  },
-  "con_scores": {
-    "coherence": <float 0-10>,
-    "evidence": <float 0-10>,
-    "persuasiveness": <float 0-10>,
-    "rebuttal_quality": <float 0-10>,
-    "overall": <float 0-10>
-  },
-  "pro_reasoning": "<2-3 sentences evaluating the Pro side's performance>",
-  "con_reasoning": "<2-3 sentences evaluating the Con side's performance>",
-  "winner": "<pro or con>",
-  "summary": "<3-4 sentence overall debate summary and winner declaration>",
-  "notable_strengths": {"pro": "<Pro's biggest strength>", "con": "<Con's biggest strength>"},
-  "notable_weaknesses": {"pro": "<Pro's main weakness>", "con": "<Con's main weakness>"}
-}
+  "scores": {{
+{scores_template}
+  }},
+  "reasonings": {{
+{reasonings_template}
+  }},
+  "winner_id": <{winner_options}>,
+  "summary": "<3-4 sentence debate summary and winner declaration>",
+  "notable_strengths": {{
+{strengths_template}
+  }},
+  "notable_weaknesses": {{
+{weaknesses_template}
+  }}
+}}
 
 JUDGING CRITERIA:
 - coherence (0-10): logical flow, structure, clarity
 - evidence (0-10): use of facts, data, examples
 - persuasiveness (0-10): emotional and rational appeal
-- rebuttal_quality (0-10): how well they addressed the opponent
-- overall (0-10): holistic performance across all rounds
+- rebuttal_quality (0-10): how well they addressed opponents
+- overall (0-10): holistic performance
 
 RULES:
-- Return ONLY the JSON object. No markdown, no backticks.
-- Be analytical and impartial. Base scores on argument quality, not topic preference.
-- overall score should reflect weighted judgment, not a simple average.
+- Return ONLY the JSON. No markdown fences.
+- Be analytical and impartial.
+- For neutral debaters, judge on quality of analysis and insight.
 """
+
+
+def build_judge_transcript(rounds: list, debater_names: dict) -> str:
+    lines = []
+    for r in rounds:
+        lines.append(f"=== ROUND {r.round_number} ===")
+        for resp in r.responses:
+            name = debater_names.get(resp.debater_id, resp.debater_id)
+            lines.append(f"\n[{name} — {resp.stance.upper()}]\n{resp.raw_text}")
+        lines.append("")
+    return "\n".join(lines)
 
 
 def build_judge_user_message(topic: str, transcript: str) -> str:
     return f"Topic: {topic}\n\n{transcript}\n\nEvaluate this debate and return your JSON verdict."
-
-
-def build_judge_transcript(rounds: list) -> str:
-    """Build a clean, readable transcript for the judge to evaluate."""
-    lines = []
-    for r in rounds:
-        lines.append(f"=== ROUND {r.round_number} ===")
-        lines.append(f"\nPRO ARGUMENT:\n{r.pro_response.raw_text}")
-        lines.append(f"\nCON ARGUMENT:\n{r.con_response.raw_text}")
-        lines.append("")
-    return "\n".join(lines)
